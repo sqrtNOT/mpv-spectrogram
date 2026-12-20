@@ -159,7 +159,7 @@ local function needs_render(t, src)
     return false
 end
 
-local function start_render(t, src)
+local function start_render(t, src, on_done)
     local delay = mp.get_property_number("audio-delay", 0)
     local dur = mp.get_property_number("duration")
     local rate = math.max(2000, math.floor(o.max_freq * 2))
@@ -175,21 +175,42 @@ local function start_render(t, src)
     local w = math.max(1, math.ceil(len * rate / spb))
     local n = w * spb
     local op = math.max(0, math.min(1, o.opacity))
+    -- Place samples by timestamp, not by count. mpv's timeline is the file's
+    -- raw timestamps minus demuxer-start-time; ffmpeg's -ss counts from its
+    -- own idea of the start (which can differ, e.g. Opus pre-skip), and
+    -- showspectrumpic ignores timestamps altogether (so a stream that starts
+    -- late, or has gaps, would slide). So: keep raw timestamps (-copyts),
+    -- seek a little early, and let aresample pad/trim so that sample 0 is
+    -- exactly at a0 on mpv's timeline. (first_pts counts in the *input*
+    -- rate of that aresample, hence resampling in a separate step first.)
+    local base_ts = 0
+    if mp.get_property_bool("rebase-start-time", true) then
+        base_ts = mp.get_property_number("demuxer-start-time", 0)
+    end
+    local abs0 = a0 + base_ts
+    local first_pts = math.floor(abs0 * rate + 0.5)
     local graph = string.format(
-        "[%s]aformat=channel_layouts=mono,aresample=%d,apad=whole_len=%d,atrim=end_sample=%d," ..
+        "[%s]aformat=channel_layouts=mono,aresample=%d,aresample=async=1:first_pts=%d,apad=whole_len=%d,atrim=end_sample=%d," ..
         "showspectrumpic=s=%dx%d:legend=0:color=%s:scale=%s:fscale=%s:gain=%s," ..
         -- overlay-add wants premultiplied alpha; the extra row keeps
         -- offset + stride*h inside the file when showing a slice
         "format=bgra,colorchannelmixer=rr=%s:gg=%s:bb=%s:aa=%s,pad=iw:ih+1[v]",
-        src.map, rate, n, n, w, h, o.color, o.scale, o.fscale, o.gain, op, op, op, op)
+        src.map, rate, first_pts, n, n, w, h, o.color, o.scale, o.fscale, o.gain, op, op, op, op)
     local file = files[next_file]
     next_file = 3 - next_file
-    local args = {
-        o.ffmpeg, "-nostdin", "-hide_banner", "-v", "error",
-        "-ss", num(a0), "-t", num(n / rate + 1), "-i", src.input,
-        "-filter_complex", graph, "-map", "[v]",
-        "-c:v", "rawvideo", "-f", "rawvideo", "-y", file,
-    }
+    local args = { o.ffmpeg, "-nostdin", "-hide_banner", "-v", "error", "-copyts" }
+    if abs0 > 1 then
+        -- seek 1 s early (aresample trims the rest); -seek_timestamp makes -ss
+        -- a raw timestamp; -noaccurate_seek leaves the trimming to aresample
+        for _, a in ipairs({ "-seek_timestamp", "1", "-noaccurate_seek", "-ss", num(abs0 - 1) }) do
+            args[#args + 1] = a
+        end
+    end
+    -- no -t: atrim ends the graph, and ffmpeg stops reading when it does
+    for _, a in ipairs({ "-i", src.input, "-filter_complex", graph, "-map", "[v]",
+                         "-c:v", "rawvideo", "-f", "rawvideo", "-y", file }) do
+        args[#args + 1] = a
+    end
     job = {
         a0 = a0, dur = n / rate, offset = -h / rate, rate = rate, spb = spb,
         w = w, h = h, file = file, key = src.key, started = mp.get_time(),
@@ -212,6 +233,7 @@ local function start_render(t, src)
             msg.error("render failed: " .. text)
             render_error = { key = this.key, text = text:match("[^\n]*$") }
         end
+        if on_done then on_done(tile == this and this or nil) end
         refresh()
     end)
 end
@@ -567,6 +589,31 @@ mp.register_event("file-loaded", function()
     set_layer("spectrum", nil)
     if visible then poll_webm() end
     refresh()
+end)
+
+-- Test hook for tests/timing_test.py: render around playback time t as if the
+-- window were `width` pixels wide (headless mpv has no OSD size), copy the
+-- image to `copy_to`, and reply with where the tile sits on the timeline.
+mp.register_script_message("spectrogram-test-render", function(t, width, copy_to)
+    local src, err = audio_source()
+    if not src then
+        mp.commandv("script-message", "spectrogram-test-result", utils.format_json({ error = err }))
+        return
+    end
+    osd_w = tonumber(width)
+    tile, render_error = nil, nil
+    start_render(tonumber(t), src, function(tl)
+        local reply = { error = render_error and render_error.text }
+        if tl then
+            local fin = io.open(tl.file, "rb")
+            local fout = io.open(copy_to, "wb")
+            fout:write(fin:read("*a"))
+            fin:close()
+            fout:close()
+            reply = { t0 = tile_t0(tl), rate = tl.rate, spb = tl.spb, w = tl.w, h = tl.h, file = copy_to }
+        end
+        mp.commandv("script-message", "spectrogram-test-result", utils.format_json(reply))
+    end)
 end)
 
 mp.register_event("shutdown", function()

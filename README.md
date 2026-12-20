@@ -63,15 +63,37 @@ again, in the background, only when the playhead nears the edge of what's been
 rendered, or when the zoom, window size or audio track changes. Each render
 takes about 0.2–0.4 s.
 
-Timing accuracy matters for this, so two details are handled:
+Timing accuracy matters for this, so three details are handled:
 
+- **Placement by timestamp.** Audio is lined up on mpv's own timeline: the
+  file's timestamps minus mpv's `demuxer-start-time`. This holds for files that
+  don't start at 0, audio that starts before or after the video, gaps, and
+  codec start-up delay (Opus, AAC).
 - **Exact column width.** `showspectrumpic` gives each column a whole number of
   samples. The render length is chosen to be an exact multiple of that, so the
   image doesn't drift against the clock.
 - **Window centring.** Each column is placed at the centre of its FFT window.
 
-Against tone bursts at known times, features land within about 2 ms of where
-they should, which is under one pixel at the default zoom.
+## Tests
+
+`tests/timing_test.py` checks that the strip shows audio where mpv actually
+plays it. It builds files with 1 kHz bursts in several layouts:
+
+- MKV, MP4/AAC and Opus
+- MPEG-TS with a +10 s start offset
+- audio starting 0.5 s before or after the video
+- audio-only FLAC
+
+For each file it takes mpv's own playback as the ground truth (mpv writes the
+audio it plays to a WAV, anchored by `audio-pts`). It then renders the
+spectrogram headless, zoomed out and zoomed in deep into the file, and compares
+where the bursts land. Every case is currently within 3.4 ms at the default
+zoom (under one pixel) and within 0.6 ms zoomed in.
+
+```
+tests/timing_test.py           # needs mpv and ffmpeg; takes about a minute
+tests/timing_test.py --only offset10.ts --keep
+```
 
 ## Not supported yet
 
