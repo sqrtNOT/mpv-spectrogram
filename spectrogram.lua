@@ -12,6 +12,7 @@
 --   Ctrl+1   clip-start        set the clip start (webm.lua) to the playhead
 --   Ctrl+2   clip-end          set the clip end (webm.lua) to the playhead
 --   Ctrl+3   clip-sub          set the clip to the subtitle line on screen
+--   Ctrl+4   clip-loop         loop the clip range (mpv's A-B loop); again to stop
 --            zoom-in/zoom-out  (no default key)
 -- With the mouse over the strip: click to seek there, drag to scrub,
 -- wheel to zoom.
@@ -46,6 +47,7 @@ local RULER = 20            -- height of the time ruler beside the strip
 local tile = nil            -- last finished render, see start_render
 local render_error = nil    -- {key, text}: don't retry a failing source until it changes
 local refresh               -- defined below
+local apply_loop            -- defined below
 
 require("mp.options").read_options(o, "spectrogram", function()
     tile = nil
@@ -59,6 +61,8 @@ local job = nil             -- render in flight
 local next_file = 1
 local clip = { s = nil, e = nil }   -- clip range as webm.lua last reported it
 local webm_seen = false
+local looping = false       -- Ctrl+4: mpv's A-B loop follows the clip range
+local subs = { key = nil, lines = {}, lanes = 1, loading = false, note = nil }
 local drag = nil
 local mouse_bound = false
 
@@ -109,6 +113,82 @@ end
 
 -- Source -------------------------------------------------------------------
 
+local function is_network(path)
+    return path:find("^%a[%w+.-]*://") ~= nil and not path:find("^file://")
+end
+
+-- Parse an edl:// URL into streams: { {headers = {name = params}, segments =
+-- {{file = ..., params = {...}}}} }. Fields are comma-separated, entries end
+-- at ';' or newline, and any value can be length-prefixed as %len%text
+-- (which is how URLs are embedded). See mpv's DOCS/edl-mpv.rst.
+local function parse_edl(s)
+    local pos, n = 1, #s
+    local streams = { { headers = {}, segments = {} } }
+    local function value(stop)
+        local len = s:match("^%%(%d+)%%", pos)
+        if len then
+            local start = pos + #len + 2
+            pos = start + tonumber(len)
+            return s:sub(start, pos - 1)
+        end
+        local e = s:find(stop, pos) or (n + 1)
+        local v = s:sub(pos, e - 1)
+        pos = e
+        return v
+    end
+    while pos <= n do
+        local fields, params = {}, {}
+        while true do
+            local v = value("[,;\n=]")
+            local c = s:sub(pos, pos)
+            if c == "=" then
+                pos = pos + 1
+                params[v] = value("[,;\n]")
+                c = s:sub(pos, pos)
+            else
+                fields[#fields + 1] = v
+            end
+            pos = pos + 1
+            if c ~= "," then break end
+        end
+        local first = fields[1] or ""
+        local cur = streams[#streams]
+        if first == "!new_stream" then
+            if #cur.segments > 0 or next(cur.headers) then
+                streams[#streams + 1] = { headers = {}, segments = {} }
+            end
+        elseif first:sub(1, 1) == "!" then
+            cur.headers[first:sub(2)] = params
+        elseif first ~= "" then
+            cur.segments[#cur.segments + 1] = { file = first, params = params }
+        end
+    end
+    return streams
+end
+
+-- For an EDL (how mpv plays most yt-dlp sources: separate video and audio
+-- URLs), the streams that could hold the audio, most likely first. mpv
+-- doesn't say which stream its audio track came from, so if ffmpeg finds no
+-- audio in one, the next is tried (see edl_pick).
+local function edl_audio_candidates(url)
+    local cands, unknown = {}, {}
+    for _, st in ipairs(parse_edl(url:sub(7))) do
+        local mt = st.headers.delay_open and st.headers.delay_open.media_type
+        local seg = st.segments[1]
+        local usable = #st.segments == 1 and not st.headers.mp4_dash
+            and not seg.file:find("^edl://")
+            and (st.headers.no_clip or not (seg.params.start or seg.params.length))
+        if usable and mt == "audio" then
+            cands[#cands + 1] = seg.file
+        elseif usable and not mt then
+            unknown[#unknown + 1] = seg.file
+        end
+    end
+    for _, f in ipairs(unknown) do cands[#cands + 1] = f end
+    return cands
+end
+local edl_pick = {}   -- edl url -> index of the candidate that has audio
+
 local function audio_source()
     local tr = mp.get_property_native("current-tracks/audio")
     if not tr then return nil, "no audio track" end
@@ -119,12 +199,148 @@ local function audio_source()
         input = mp.get_property("stream-open-filename") or mp.get_property("path")
     end
     if not input then return nil, "no input" end
-    if input:find("^edl://") or input:find("^ytdl://") then
-        return nil, "this kind of source isn't supported yet"
+    if input:find("^ytdl://") then return nil, "waiting for yt-dlp" end
+    if input:find("^edl://") then
+        local cands = edl_audio_candidates(input)
+        local pick = edl_pick[input] or 1
+        if not cands[pick] then
+            return nil, "segmented (DASH/HLS) streams aren't supported"
+        end
+        return { input = cands[pick], map = "0:a:0", key = input .. "|" .. pick,
+                 edl = input, pick = pick, more = cands[pick + 1] ~= nil }
     end
     local idx = tr["ff-index"]
     if not idx then return nil, "audio track has no ffmpeg index" end
     return { input = input, map = "0:" .. idx, key = input .. "|" .. idx }
+end
+
+-- ffmpeg input options so network sources are fetched the way mpv fetches
+-- them (yt-dlp sets user agent, cookies and other headers on mpv)
+local function http_args(input)
+    if not input:find("^https?://") then return {} end
+    local a = {}
+    local ua = mp.get_property("user-agent")
+    if ua and ua ~= "" then a[#a + 1] = "-user_agent"; a[#a + 1] = ua end
+    local hdrs = mp.get_property_native("http-header-fields") or {}
+    if #hdrs > 0 then a[#a + 1] = "-headers"; a[#a + 1] = table.concat(hdrs, "\r\n") .. "\r\n" end
+    return a
+end
+
+-- Subtitle lines -----------------------------------------------------------
+--
+-- Subtitle times (sub-start/sub-end, and the times in the subtitle track) are
+-- in the subtitle's own time; mpv shows a line at time * sub-speed + sub-delay.
+-- Measured: with sub-delay 0.5 a line at 1.0 shows at 1.5, with sub-speed 2 at
+-- 2.0. Embedded tracks are on mpv's timeline (raw timestamp minus
+-- demuxer-start-time, like audio); external files are used as they are.
+
+local function sub_to_play(t)
+    if not t then return nil end
+    return t * mp.get_property_number("sub-speed", 1) + mp.get_property_number("sub-delay", 0)
+end
+
+-- the line on screen, in playback time
+local function current_sub()
+    return sub_to_play(mp.get_property_number("sub-start")), sub_to_play(mp.get_property_number("sub-end"))
+end
+
+local IMAGE_SUBS = {
+    hdmv_pgs_subtitle = true, dvd_subtitle = true, dvb_subtitle = true,
+    dvb_teletext = true, xsub = true,
+}
+
+-- where to read every line of the selected subtitle track from
+local function sub_source()
+    local tr = mp.get_property_native("current-tracks/sub")
+    if not tr then return nil end
+    if IMAGE_SUBS[tr.codec] then return nil, "image subtitles: only the line on screen is shown" end
+    if tr.external then
+        local f = tr["external-filename"]
+        if not f then return nil end
+        if f:find("^memory://") then
+            return { key = f, memory = f:sub(10), base = 0 }
+        end
+        return { key = f .. "|" .. (tr["ff-index"] or 0), input = f, map = "0:" .. (tr["ff-index"] or "s:0"), base = 0 }
+    end
+    local input = mp.get_property("stream-open-filename") or mp.get_property("path")
+    if not input or input:find("^edl://") or is_network(input) then
+        -- would mean reading (downloading) the whole file
+        return nil, "embedded subtitles of a stream: only the line on screen is shown"
+    end
+    local base = 0
+    if mp.get_property_bool("rebase-start-time", true) then
+        base = mp.get_property_number("demuxer-start-time", 0)
+    end
+    return { key = input .. "|" .. tr["ff-index"], input = input, map = "0:" .. tr["ff-index"], base = base }
+end
+
+local function parse_time(str)
+    -- [hh:]mm:ss[.,]fff
+    local h, m, sec, frac = str:match("^(%d+):(%d+):(%d+)[,.](%d+)$")
+    if not h then
+        m, sec, frac = str:match("^(%d+):(%d+)[,.](%d+)$")
+        h = 0
+    end
+    if not m then return nil end
+    return tonumber(h) * 3600 + tonumber(m) * 60 + tonumber(sec) + tonumber(frac) / 10 ^ #frac
+end
+
+-- SRT or WebVTT text -> sorted {s, e, lane} in subtitle time
+local function parse_cues(text, base)
+    local lines = {}
+    for a, b in text:gmatch("([%d:.,]+)%s+%-%->%s+([%d:.,]+)") do
+        local s, e = parse_time(a), parse_time(b)
+        if s and e and e > s then lines[#lines + 1] = { s = s - base, e = e - base } end
+    end
+    table.sort(lines, function(x, y) return x.s < y.s end)
+    -- overlapping lines (signs, two speakers) go in separate lanes, up to 3
+    local lane_end, lanes = {}, 1
+    for _, l in ipairs(lines) do
+        local lane = 1
+        while lane_end[lane] and lane_end[lane] > l.s + 0.001 and lane < 3 do lane = lane + 1 end
+        lane_end[lane] = l.e
+        l.lane = lane
+        lanes = math.max(lanes, lane)
+    end
+    return lines, lanes
+end
+
+local function load_subs(src, on_done)
+    subs.key, subs.lines, subs.lanes, subs.note = src.key, {}, 1, nil
+    if src.memory then
+        subs.lines, subs.lanes = parse_cues(src.memory, src.base)
+        if on_done then on_done() end
+        return
+    end
+    subs.loading = true
+    mp.command_native_async({
+        name = "subprocess", playback_only = false, capture_stdout = true, capture_stderr = true,
+        args = { o.ffmpeg, "-nostdin", "-hide_banner", "-v", "error", "-copyts",
+                 "-i", src.input, "-map", src.map, "-c:s", "srt", "-f", "srt", "-" },
+    }, function(ok, res, err)
+        subs.loading = false
+        if subs.key ~= src.key then return end   -- track changed meanwhile
+        if ok and res and res.status == 0 then
+            subs.lines, subs.lanes = parse_cues(res.stdout or "", src.base)
+            msg.verbose(string.format("loaded %d subtitle lines", #subs.lines))
+        else
+            subs.note = "couldn't read the subtitle track"
+            msg.warn("subtitle lines: " .. ((res and res.stderr) or err or "ffmpeg failed"))
+        end
+        if on_done then on_done() end
+        refresh()
+    end)
+end
+
+local function update_subs()
+    local src, note = sub_source()
+    if not src then
+        if subs.key ~= nil or subs.note ~= note then
+            subs.key, subs.lines, subs.note = nil, {}, note
+        end
+        return
+    end
+    if src.key ~= subs.key and not subs.loading then load_subs(src) end
 end
 
 -- Rendering ------------------------------------------------------------------
@@ -206,6 +422,7 @@ local function start_render(t, src, on_done)
             args[#args + 1] = a
         end
     end
+    for _, a in ipairs(http_args(src.input)) do args[#args + 1] = a end
     -- no -t: atrim ends the graph, and ffmpeg stops reading when it does
     for _, a in ipairs({ "-i", src.input, "-filter_complex", graph, "-map", "[v]",
                          "-c:v", "rawvideo", "-f", "rawvideo", "-y", file }) do
@@ -230,8 +447,14 @@ local function start_render(t, src, on_done)
         else
             local text = (res and res.stderr ~= "" and res.stderr) or err or "ffmpeg failed"
             text = text:gsub("%s+$", "")
-            msg.error("render failed: " .. text)
-            render_error = { key = this.key, text = text:match("[^\n]*$") }
+            if src.edl and src.more and text:find("matches no streams") then
+                -- this EDL stream has no audio; try the next one
+                msg.verbose("EDL stream " .. src.pick .. " has no audio, trying the next")
+                edl_pick[src.edl] = src.pick + 1
+            else
+                msg.error("render failed: " .. text)
+                render_error = { key = this.key, text = text:match("[^\n]*$") }
+            end
         end
         if on_done then on_done(tile == this and this or nil) end
         refresh()
@@ -347,9 +570,28 @@ local function draw_ass(t, src_err)
     out[#out + 1] = rect(0, sy, osd_w, sy + o.height, "000000", 0x20)
     out[#out + 1] = rect(0, ry, osd_w, ry + RULER, "101010", 0x30)
 
-    -- current subtitle line and clip range as bands in the ruler
-    local ss, se = mp.get_property_number("sub-start"), mp.get_property_number("sub-end")
-    if ss and se then band(ss, se, ry, ry + RULER, "FFD000", 0xA0) end
+    -- subtitle lines as bands in the ruler, in lanes where they overlap:
+    -- lines on screen now bright, the others darker, each with a dark notch
+    -- at its start so back-to-back lines stay distinct. Without the full list
+    -- (image subs, embedded subs of a stream), just the line on screen.
+    if #subs.lines > 0 then
+        local speed = mp.get_property_number("sub-speed", 1)
+        local delay = mp.get_property_number("sub-delay", 0)
+        local lane_h = math.floor(RULER / subs.lanes)
+        for _, l in ipairs(subs.lines) do
+            local a, b = l.s * speed + delay, l.e * speed + delay
+            if b > vs and a < ve then
+                local y0 = ry + (l.lane - 1) * lane_h
+                local y1 = y0 + lane_h - 1
+                local now = a <= t and t < b
+                band(a, b, y0, y1, now and "FFD000" or "A07800", now and 0x40 or 0x60)
+                band(a, a + 2 / p, y0, y1, "000000", 0x20)
+            end
+        end
+    else
+        local ss, se = current_sub()
+        if ss and se then band(ss, se, ry, ry + RULER, "FFD000", 0xA0) end
+    end
     if clip.s and clip.e and clip.e > clip.s then
         local edge = o.position == "bottom" and ry or ry + RULER - 5
         band(clip.s, clip.e, edge, edge + 5, "40FF60", 0x30)
@@ -376,6 +618,8 @@ local function draw_ass(t, src_err)
         status = "ffmpeg: " .. render_error.text .. "   " .. status
     elseif job and not tile then
         status = "rendering…   " .. status
+    elseif subs.loading then
+        status = "reading subtitles…   " .. status
     end
     out[#out + 1] = rect(osd_w - 12 - 8 * #status, ry, osd_w, ry + RULER, "101010", 0x30)
     out[#out + 1] = text(osd_w - 6, ry + RULER / 2, 6, 14, "FFFFFF", status)
@@ -403,6 +647,7 @@ refresh = function()
     local src, src_err = audio_source()
     if src and tile and tile.key ~= src.key then tile = nil end
     if src and not job and needs_render(t, src) then start_render(t, src) end
+    update_subs()
 
     local p = pps()
     local vs = t - o.span / 2
@@ -410,8 +655,9 @@ refresh = function()
     local dur = mp.get_property_number("duration")
     draw_spectrum(t)
     set_line("playhead", math.floor(osd_w / 2) - 1, 2)
-    set_line("sub_s", xof(mp.get_property_number("sub-start")), 1)
-    set_line("sub_e", xof(mp.get_property_number("sub-end")), 1)
+    local ss, se = current_sub()
+    set_line("sub_s", xof(ss), 1)
+    set_line("sub_e", xof(se), 1)
     -- webm.lua's default range is the whole file; only show edges you've set
     set_line("clip_s", clip.s and clip.s > 0.001 and xof(clip.s) or nil, 2)
     set_line("clip_e", clip.e and not (dur and clip.e >= dur - 0.001) and xof(clip.e) - 1 or nil, 2)
@@ -419,6 +665,16 @@ refresh = function()
 end
 
 -- webm.lua clip range ----------------------------------------------------------
+
+-- point mpv's A-B loop at the clip range (while Ctrl+4 looping is on)
+apply_loop = function()
+    local s = clip.s or 0
+    local e = clip.e or mp.get_property_number("duration")
+    if e and e > s then
+        mp.set_property_number("ab-loop-a", s)
+        mp.set_property_number("ab-loop-b", e)
+    end
+end
 -- Uses webm.lua's mpv-webm-set-range / mpv-webm-get-state messages (upstream
 -- registers them for its tests; they aren't documented API yet).
 
@@ -431,6 +687,7 @@ mp.register_script_message("webm-state", function(json)
     if e and e < 0 then e = nil end
     if s ~= clip.s or e ~= clip.e then
         clip.s, clip.e = s, e
+        if looping then apply_loop() end
         refresh()
     end
 end)
@@ -448,6 +705,7 @@ local function set_clip(s, e)
         return
     end
     clip.s, clip.e = s, e
+    if looping then apply_loop() end
     mp.commandv("script-message", "mpv-webm-set-range",
         utils.format_json({ startTime = s, endTime = e }))
     local note = ""
@@ -467,12 +725,39 @@ mp.add_key_binding("ctrl+2", "clip-end", function()
     if t then set_clip(nil, t) end
 end)
 mp.add_key_binding("ctrl+3", "clip-sub", function()
-    local ss, se = mp.get_property_number("sub-start"), mp.get_property_number("sub-end")
+    local ss, se = current_sub()
     if not (ss and se) then
         mp.osd_message("Spectrogram: no subtitle line on screen")
         return
     end
     set_clip(ss, se)
+end)
+
+-- Ctrl+4: hear exactly what would be encoded, on repeat
+mp.add_key_binding("ctrl+4", "clip-loop", function()
+    if looping then
+        looping = false
+        mp.set_property("ab-loop-a", "no")
+        mp.set_property("ab-loop-b", "no")
+        mp.osd_message("Clip loop off")
+        return
+    end
+    local s = clip.s or 0
+    local e = clip.e or mp.get_property_number("duration")
+    if not e or e <= s then
+        mp.osd_message("Spectrogram: set a clip range first")
+        return
+    end
+    looping = true
+    apply_loop()
+    mp.commandv("seek", num(s), "absolute+exact")
+    mp.set_property_bool("pause", false)
+    mp.osd_message(string.format("Looping clip %s → %s (Ctrl+4 to stop)", fmt_time(s), fmt_time(e)), 2)
+end)
+
+-- if the loop is cleared some other way (mpv's `l` key), stop following
+mp.observe_property("ab-loop-a", "native", function(_, v)
+    if looping and (v == nil or v == "no") then looping = false end
 end)
 
 -- Zoom -------------------------------------------------------------------------
@@ -578,7 +863,8 @@ mp.add_key_binding("a", "toggle", function()
 end)
 
 for _, p in ipairs({ "time-pos", "osd-dimensions", "audio-delay", "current-tracks/audio",
-                     "sub-start", "sub-end", "duration" }) do
+                     "sub-start", "sub-end", "sub-delay", "sub-speed", "current-tracks/sub",
+                     "duration" }) do
     mp.observe_property(p, "native", function() refresh() end)
 end
 
@@ -586,6 +872,7 @@ mp.register_event("file-loaded", function()
     tile = nil
     render_error = nil
     clip.s, clip.e = nil, nil
+    looping = false
     set_layer("spectrum", nil)
     if visible then poll_webm() end
     refresh()
@@ -602,7 +889,12 @@ mp.register_script_message("spectrogram-test-render", function(t, width, copy_to
     end
     osd_w = tonumber(width)
     tile, render_error = nil, nil
-    start_render(tonumber(t), src, function(tl)
+    local function done(tl)
+        if not tl and not render_error then
+            -- EDL stream without audio: audio_source() now picks the next one
+            local nsrc = audio_source()
+            if nsrc then return start_render(tonumber(t), nsrc, done) end
+        end
         local reply = { error = render_error and render_error.text }
         if tl then
             local fin = io.open(tl.file, "rb")
@@ -613,7 +905,24 @@ mp.register_script_message("spectrogram-test-render", function(t, width, copy_to
             reply = { t0 = tile_t0(tl), rate = tl.rate, spb = tl.spb, w = tl.w, h = tl.h, file = copy_to }
         end
         mp.commandv("script-message", "spectrogram-test-result", utils.format_json(reply))
-    end)
+    end
+    start_render(tonumber(t), src, done)
+end)
+
+-- Test hook for tests/subs_test.py: read the selected subtitle track's lines
+-- and reply with them in playback time.
+mp.register_script_message("spectrogram-test-subs", function()
+    local function reply(extra)
+        local speed = mp.get_property_number("sub-speed", 1)
+        local delay = mp.get_property_number("sub-delay", 0)
+        local out = {}
+        for _, l in ipairs(subs.lines) do out[#out + 1] = { l.s * speed + delay, l.e * speed + delay } end
+        mp.commandv("script-message", "spectrogram-test-result",
+            utils.format_json({ lines = out, note = subs.note, error = extra }))
+    end
+    local src, note = sub_source()
+    if not src then return reply(note or "no subtitle track") end
+    load_subs(src, function() reply(subs.note) end)
 end)
 
 mp.register_event("shutdown", function()

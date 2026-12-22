@@ -4,6 +4,9 @@
 For each test file (same audio, different container layouts and start
 offsets), this:
 
+Sources include yt-dlp-style edl:// URLs and files over HTTP (served from
+localhost; nothing touches the real network).
+
 1. gets the ground truth from mpv itself: it plays from 2.3 s, writes
    the audio mpv plays to a WAV (ao=pcm), and finds where the 1 kHz bursts
    start and end on mpv's timeline (anchored by audio-pts, so it doesn't
@@ -17,16 +20,20 @@ offsets), this:
 Needs mpv and ffmpeg on PATH. Usage: tests/timing_test.py [--keep] [--only NAME]
 """
 import argparse
+import functools
+import http.server
 import json
 import os
 import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import wave
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-SCRIPT = os.path.join(os.path.dirname(HERE), "spectrogram.lua")
+# SPECTROGRAM_SCRIPT=... tests another copy (e.g. to check the test can fail)
+SCRIPT = os.environ.get("SPECTROGRAM_SCRIPT") or os.path.join(os.path.dirname(HERE), "spectrogram.lua")
 PROBE = os.path.join(HERE, "probe.lua")
 GT_PROBE = os.path.join(HERE, "gt_probe.lua")
 
@@ -56,7 +63,98 @@ VARIANTS = {
     "audio-late.mkv":  dict(v_in=[], a_in=["-itsoffset", "0.5"], out=[*X264, "-c:a", "flac"]),
     "audio-early.mkv": dict(v_in=["-itsoffset", "0.5"], a_in=[], out=[*X264, "-c:a", "flac"]),
     "audio-only.flac": dict(v_in=None, a_in=[], out=["-c:a", "flac"]),
+    # how mpv plays yt-dlp sources: an edl:// URL joining separate video and
+    # audio streams (see make_edl). The video stream comes first, so the
+    # script's "no audio here, try the next stream" fallback is exercised.
+    "ytdl.edl":        dict(edl="plain"),
+    "ytdl-tagged.edl": dict(edl="tagged"),
+    "http.mkv":        dict(http="plain.mkv"),
+    "ytdl-http.edl":   dict(edl="plain", http=True),
 }
+
+_server = None
+
+
+class RangeHandler(http.server.SimpleHTTPRequestHandler):
+    """Static files with HTTP Range support (real media servers have it, and
+    mpv needs it to seek), and no request logging."""
+
+    def log_message(self, *args):
+        pass
+
+    def send_head(self):
+        rng = self.headers.get("Range")
+        path = self.translate_path(self.path)
+        if not rng or not os.path.isfile(path):
+            return super().send_head()
+        size = os.path.getsize(path)
+        start, _, end = rng.replace("bytes=", "").partition("-")
+        start = int(start or 0)
+        end = min(int(end) if end else size - 1, size - 1)
+        if start >= size:
+            self.send_error(416)
+            return None
+        f = open(path, "rb")
+        f.seek(start)
+        self.send_response(206)
+        self.send_header("Content-Type", self.guess_type(path))
+        self.send_header("Accept-Ranges", "bytes")
+        self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+        self.send_header("Content-Length", str(end - start + 1))
+        self.end_headers()
+        self._remaining = end - start + 1
+        return f
+
+    def copyfile(self, source, outputfile):
+        remaining = getattr(self, "_remaining", None)
+        if remaining is None:
+            return super().copyfile(source, outputfile)
+        try:
+            while remaining > 0:
+                chunk = source.read(min(65536, remaining))
+                if not chunk:
+                    break
+                outputfile.write(chunk)
+                remaining -= len(chunk)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+
+def serve(tmp):
+    """Serve tmp over HTTP on localhost (once); returns the base URL."""
+    global _server
+    if not _server:
+        handler = functools.partial(RangeHandler, directory=tmp)
+        _server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        threading.Thread(target=_server.serve_forever, daemon=True).start()
+    return f"http://127.0.0.1:{_server.server_address[1]}"
+
+
+def edl_escape(s):
+    return f"%{len(s.encode())}%{s}"
+
+
+def make_edl(tmp, style, over_http):
+    """An edl:// URL shaped like mpv's ytdl hook builds them."""
+    v = os.path.join(tmp, "edl-video.mkv")
+    a = os.path.join(tmp, "edl-audio.webm")
+    if not os.path.exists(v):
+        r1 = run(["ffmpeg", "-nostdin", "-v", "error", "-y", "-f", "lavfi", "-i", VIDEO, *X264, v])
+        r2 = run(["ffmpeg", "-nostdin", "-v", "error", "-y", "-f", "lavfi", "-i", AUDIO, "-c:a", "libopus", a])
+        if r1.returncode or r2.returncode:
+            raise RuntimeError(f"ffmpeg failed: {r1.stderr} {r2.stderr}")
+    if over_http:
+        base = serve(tmp)
+        v, a = f"{base}/{os.path.basename(v)}", f"{base}/{os.path.basename(a)}"
+    if style == "tagged":   # ytdl_hook with all_formats (adds length= to delay-loaded streams)
+        streams = [f"!new_stream;!no_clip;!no_chapters;!delay_open,media_type=video,codec=h264;"
+                   f"{edl_escape(v)},length={DURATION}",
+                   f"!new_stream;!no_clip;!no_chapters;!delay_open,media_type=audio,codec=opus;"
+                   f"{edl_escape(a)},length={DURATION}"]
+    else:                   # default: one stream per requested format
+        streams = [f"!new_stream;!no_clip;!no_chapters;{edl_escape(v)}",
+                   f"!new_stream;!no_clip;!no_chapters;{edl_escape(a)}"]
+    return "edl://" + ";".join(streams)
 
 
 def run(args, **kw):
@@ -64,6 +162,11 @@ def run(args, **kw):
 
 
 def make_media(tmp, name, spec):
+    if "edl" in spec:
+        return make_edl(tmp, spec["edl"], spec.get("http", False))
+    if "http" in spec:
+        make_media(tmp, spec["http"], VARIANTS[spec["http"]])
+        return f"{serve(tmp)}/{spec['http']}"
     path = os.path.join(tmp, name)
     args = ["ffmpeg", "-nostdin", "-v", "error", "-y"]
     if spec["v_in"] is not None:
@@ -92,7 +195,7 @@ def runs_over(values, threshold, min_len):
 
 def ground_truth(tmp, media):
     """Burst (start, end) times on mpv's timeline, from the audio mpv plays."""
-    wav = os.path.join(tmp, os.path.basename(media) + ".gt.wav")
+    wav = os.path.join(tmp, f"gt-{abs(hash(media))}.wav")
     r = run(["mpv", "--no-config", "--quiet", "--msg-level=all=error,gt_probe=info",
              "--vo=null", "--ao=pcm", f"--ao-pcm-file={wav}",
              "--audio-format=s16", "--audio-channels=mono", "--audio-samplerate=48000",
@@ -118,7 +221,7 @@ def ground_truth(tmp, media):
 def spectrogram_bursts(tmp, media, t, span, width=1920):
     """Burst (start, end) times as the strip would show them, and the time
     range the render covers."""
-    out = os.path.join(tmp, f"{os.path.basename(media)}.{t}.tile.bgra")
+    out = os.path.join(tmp, f"tile-{abs(hash(media))}-{t}.bgra")
     r = run(["mpv", "--no-config", "--quiet", "--vo=null", "--ao=null", "--msg-level=all=error,probe=info",
              f"--script={SCRIPT}", f"--script={PROBE}",
              f"--script-opts=probe-t={t},probe-width={width},probe-out={out},spectrogram-span={span}",
